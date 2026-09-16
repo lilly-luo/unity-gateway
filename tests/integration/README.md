@@ -153,7 +153,7 @@ fails the selected CUJ, rather than skipping it.
 There are **40 live cases** (including 4 TUI journeys) and **5 installation
 checks** with both agents. A separate **3 managed-workspace cases** (one per agent
 plus an idempotent re-configure, marker `managed`) run against a workspace that publishes a CodingAgentConfig; see
-"Managed-workspace journeys" below. A further **4 `managed_fixture` cases** inject the admin config
+"Managed-workspace journeys" below. A further **6 `managed_fixture` cases** inject the admin config
 locally (via `UCODE_MANAGED_CONFIG_STUB`) to cover shapes the live workspace does not publish; each
 differs from the published config in what it asserts so it proves the injected config drove configure.
 See the named coverage and gaps matrix in
