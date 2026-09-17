@@ -50,6 +50,7 @@ from ucode.managed_files import (
     current_os,
     managed_file_conflicts,
     managed_file_is_verified,
+    managed_file_snapshots,
     managed_file_status,
     managed_writes_allowed,
     mark_managed_file_verified,
@@ -198,7 +199,6 @@ CLAUDE_CONDITIONAL_ENV_KEYS = ("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",)
 # settings file on every launch so stale values never linger.
 CLAUDE_REMOVED_ENV_KEYS = ("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",)
 CLAUDE_MANAGED_PICKER_KEYS = ("availableModels", "enforceAvailableModels", "modelPicker")
-CLAUDE_PRUNED_PICKER_KEYS = ("availableModels", "enforceAvailableModels")
 ANTHROPIC_CUSTOM_HEADERS_ENV_KEY = "ANTHROPIC_CUSTOM_HEADERS"
 CLAUDE_MANAGED_CUSTOM_HEADER_NAMES = frozenset(
     {
@@ -757,7 +757,14 @@ def write_tool_config(
 
     # V2 installs routing hooks in a transient per-launch settings file. Persistent settings must
     # contain no ucode routing hooks; surgically strip legacy ones while preserving user hooks.
-    def _compose(base: dict, *, enforce_model_default_hierarchy: bool) -> dict:
+    def _compose(
+        base: dict,
+        *,
+        enforce_model_default_hierarchy: bool,
+        private: bool,
+        original: dict | None,
+        last_applied: dict | None,
+    ) -> dict:
         base_env = base.get("env")
         existing_custom_headers = (
             base_env.get(ANTHROPIC_CUSTOM_HEADERS_ENV_KEY) if isinstance(base_env, dict) else None
@@ -816,19 +823,57 @@ def write_tool_config(
             # longer writes.
             for key in CLAUDE_REMOVED_ENV_KEYS:
                 merged_env.pop(key, None)
+        # render_overlay writes the picker only for a static managed list. On any other run (an
+        # unmanaged workspace or a provider switch) the stale picker is dropped. ucode owns its
+        # private file outright, so it clears the whole picker there. In the OS-managed file the
+        # picker is shared with the administrator: treat it as one unit and revert it to its
+        # pre-ucode baseline only when it is unchanged since ucode last wrote it, so ucode removes
+        # only what it introduced and never an admin's own or later-edited picker.
+        if not any(key in overlay_for_merge for key in CLAUDE_MANAGED_PICKER_KEYS):
+            if private:
+                for key in CLAUDE_MANAGED_PICKER_KEYS:
+                    merged.pop(key, None)
+            elif last_applied is not None:
+                live_picker = [merged.get(key) for key in CLAUDE_MANAGED_PICKER_KEYS]
+                ucode_picker = [last_applied.get(key) for key in CLAUDE_MANAGED_PICKER_KEYS]
+                if live_picker == ucode_picker:
+                    baseline = original or {}
+                    for key in CLAUDE_MANAGED_PICKER_KEYS:
+                        if key in baseline:
+                            merged[key] = baseline[key]
+                        else:
+                            merged.pop(key, None)
         if "otelHeadersHelper" not in overlay_for_merge:
             merged.pop("otelHeadersHelper", None)
         sync_smart_routing_hooks(merged, state, enabled=False)
         return merged
 
+    # ucode owns its private settings file outright, so it clears any stale picker there. For the
+    # OS-managed file it needs both the pre-ucode baseline and its last write to revert only its
+    # own picker (a three-way merge), leaving an admin's own or later-edited picker in place.
+    managed_original, managed_last_applied = managed_file_snapshots(
+        "claude", _parse_managed_settings
+    )
     write_json_file(
         CLAUDE_SETTINGS_PATH,
-        _compose(read_json_safe(CLAUDE_SETTINGS_PATH), enforce_model_default_hierarchy=False),
+        _compose(
+            read_json_safe(CLAUDE_SETTINGS_PATH),
+            enforce_model_default_hierarchy=False,
+            private=True,
+            original=None,
+            last_applied=None,
+        ),
     )
 
     _reconcile_managed_settings(
         state,
-        lambda base: _compose(base, enforce_model_default_hierarchy=provider is None),
+        lambda base: _compose(
+            base,
+            enforce_model_default_hierarchy=provider is None,
+            private=False,
+            original=managed_original,
+            last_applied=managed_last_applied,
+        ),
         managed_file_keys,
         relayed,
     )
@@ -919,8 +964,9 @@ def _reconcile_managed_settings(
     configuration mirrors ucode's settings there. The same compose operation that produced the
     private file is applied to the existing managed file, preserving unrelated IT-authored keys.
 
-    `ug configure` updates gateway-owned fields in this file, but does not generate or modify
-    the `modelPicker` object; an existing picker is retained by the merge.
+    `ug configure` updates gateway-owned fields in this file. It writes the picker
+    (`availableModels`/`modelPicker`) for a static managed list and removes the picker keys it
+    previously wrote when it no longer manages one, leaving an administrator's own picker untouched.
 
     Relayed launches are skipped: they depend on a per-session loopback refresh proxy that only runs
     during `ucode claude`, so a bare `claude` could not reach the gateway anyway.

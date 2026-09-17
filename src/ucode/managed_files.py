@@ -168,6 +168,36 @@ def _print_managed_write_permission(display: str) -> None:
     _managed_write_notice_shown = True
 
 
+def managed_file_snapshots(tool: str, parser: ManagedParser) -> tuple[dict | None, dict | None]:
+    """Return ``(original, last_applied)`` parsed snapshots of ``tool``'s managed file.
+
+    ``original`` is the pre-ucode baseline; ``last_applied`` is what ucode last wrote. A caller
+    reverting a value ucode owns compares the live value against ``last_applied`` (unchanged since
+    ucode wrote it) and restores ``original`` (the value before ucode, if any) as a three-way merge,
+    so it removes only what ucode itself introduced and never an administrator's own or edited entry.
+    Either element is None when its snapshot is absent or cannot be read/parsed, so callers fall back
+    to keeping the live value.
+    """
+
+    def _parse(text: str | None) -> dict | None:
+        if text is None:
+            return None
+        try:
+            return parser(text)
+        except Exception:  # noqa: BLE001 - an unparseable snapshot just means "unknown".
+            return None
+
+    try:
+        entry = _manifest_files(_load_manifest()).get(tool)
+        if not isinstance(entry, dict):
+            return None, None
+        return _parse(_snapshot_text(entry, "backup_file")), _parse(
+            _snapshot_text(entry, "last_applied_file")
+        )
+    except RuntimeError:
+        return None, None
+
+
 def managed_file_conflicts(
     existing: dict, desired: dict, owned_paths: list[list[str]]
 ) -> list[str]:

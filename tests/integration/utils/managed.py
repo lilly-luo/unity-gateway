@@ -10,8 +10,11 @@ import json
 from pathlib import Path
 
 
-def set_managed_config_stub(session, tmp_path, config: dict) -> None:
-    """Write ``config`` to a file and point ``UCODE_MANAGED_CONFIG_STUB`` at it for this session."""
+def set_managed_config_stub(session, tmp_path, config: dict | None) -> None:
+    """Write ``config`` to a file and point ``UCODE_MANAGED_CONFIG_STUB`` at it for this session.
+
+    ``None`` writes an explicit JSON ``null``, which reproduces a workspace that publishes no
+    managed config (the stub's no-config state)."""
     stub = Path(tmp_path) / "managed-config.json"
     stub.write_text(json.dumps(config))
     session.env["UCODE_MANAGED_CONFIG_STUB"] = str(stub)
@@ -44,3 +47,8 @@ def build_codex_agent_config(*, models: list[str]) -> dict:
             "default_models": {"default_model": models[0]},
         },
     }
+
+
+def build_mps_agent_config(agent: str, provider: str) -> dict:
+    """A model-discovery config routing ``agent`` through a Model Provider Service (no static list)."""
+    return {"agent": agent, "config": {"models": {"model_provider_service": provider}}}
