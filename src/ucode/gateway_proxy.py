@@ -260,7 +260,8 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length else None
         url = self.path.lstrip("/")
         # Databricks-hosted models authenticate with the gateway token in `Authorization`;
-        # everything else keeps the relay path to the Anthropic subscription.
+        # everything else keeps the relay path to the Anthropic subscription. Inert for a
+        # plain forward (e.g. OTLP): a non-JSON body yields no model, so this is False.
         route_databricks = is_databricks_routed_model(_request_model(body))
         log_proxy_diagnostic(
             "request_start",
@@ -430,18 +431,22 @@ def start_proxy(
     port: int,
     token_header: str,
     force_refresh_near_expiry: bool,
+    upstream_path: str,
 ) -> tuple[ThreadingHTTPServer, TokenCache, httpx.Client]:
     """Start the loopback refresh proxy + its background token refresher.
 
     Binds ``port``, falling back to a fresh OS-assigned port when it is already
     in use (e.g. a prior session's proxy that was killed before its teardown ran
     still holds the socket). The caller reads ``server.server_address[1]`` for the
-    actual port and points Claude Code at it.
+    actual port and points the client agent at it.
+
+    ``upstream_path`` is the gateway suffix requests forward to — the inference
+    seam passes ``ai-gateway/anthropic/``, OTLP trace ingest ``ai-gateway/otel/``.
 
     Returns (server, cache, client); the caller runs the server (e.g. in a
     thread) and calls shutdown()/cache.stop()/client.close() on exit.
     """
-    upstream_base = f"{workspace.rstrip('/')}/ai-gateway/anthropic/"
+    upstream_base = f"{workspace.rstrip('/')}/{upstream_path.lstrip('/')}"
     cache = TokenCache(
         workspace,
         profile,

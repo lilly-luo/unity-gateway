@@ -527,6 +527,7 @@ class TestStartProxyPortFallback:
                 busy_port,
                 token_header=gateway_proxy.AI_GATEWAY_TOKEN_HEADER,
                 force_refresh_near_expiry=False,
+                upstream_path="ai-gateway/anthropic/",
             )
             try:
                 bound = server.server_address[1]
@@ -593,3 +594,28 @@ class TestRelayedOssRouting:
         assert sent["Authorization"] == "Bearer anthropic-oauth"
         assert sent[gateway_proxy.AI_GATEWAY_TOKEN_HEADER] == "Bearer tok1"
         assert sent["Databricks-Model-Provider-Service"] == "cat.s.relayed_mps"
+
+
+class TestStartProxyParams:
+    """start_proxy takes an explicit upstream_path so a second seam (OTLP trace
+    ingest) can forward to a different gateway path."""
+
+    def test_upstream_path_sets_base_url(self, monkeypatch):
+        monkeypatch.setattr(
+            gateway_proxy, "get_databricks_token", lambda *a, **k: _make_jwt(time.time() + 3600)
+        )
+        for path in ("ai-gateway/otel/", "ai-gateway/anthropic/"):
+            server, cache, client = gateway_proxy.start_proxy(
+                "https://ws.example.com/",
+                None,
+                0,
+                token_header=gateway_proxy.AUTHORIZATION_HEADER,
+                force_refresh_near_expiry=True,
+                upstream_path=path,
+            )
+            try:
+                assert str(client.base_url) == f"https://ws.example.com/{path}"
+            finally:
+                cache.stop()
+                server.server_close()  # never ran serve_forever; shutdown() would deadlock
+                client.close()
