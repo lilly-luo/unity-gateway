@@ -8,11 +8,11 @@ generated agent configs carry that parent schema and let each agent discover mod
 """
 
 import json
+import tomllib
 
 import pytest
 from utils.terminal import AgentTerminal
 
-MANAGED_CODEX_MODEL = "system.ai.gpt-5-6-sol"
 MANAGED_PARENT_SCHEMA = "system.ai"
 
 
@@ -49,21 +49,18 @@ def test_ug_configure_managed_codex(live_session, workspace):
     """Scenario: run `ug configure` on a workspace that publishes a managed config.
 
     Expected: ug applies the admin config to every enabled agent without showing the
-    personal agent selector, Codex's generated model catalog lists exactly the admin's static
-    model_services, and launching Codex reaches a real gateway prompt rather than the
-    account-login flow.
+    personal agent selector, Codex's generated provider config carries the admin's Unity Catalog
+    parent schema without a static catalog, and launching Codex reaches a real gateway prompt
+    rather than the account-login flow.
     """
     session = live_session
     result = session.run("configure", "--workspace", workspace, "--skip-upgrade", timeout=240)
     assert "Select coding agents to configure:" not in result.stdout, result.stdout
 
-    catalog = json.loads((session.home / ".ucode" / "codex-model-catalog.json").read_text())
-    listed = [
-        model.get("slug")
-        for model in catalog.get("models", [])
-        if model.get("visibility") == "list"
-    ]
-    assert listed == [MANAGED_CODEX_MODEL], catalog
+    config = tomllib.loads((session.home / ".codex" / "ucode.config.toml").read_text())
+    headers = config["model_providers"]["Databricks"]["http_headers"]
+    assert headers["Databricks-Model-Service-Parent-Schema"] == MANAGED_PARENT_SCHEMA
+    assert not (session.home / ".ucode" / "codex-model-catalog.json").exists()
 
     with AgentTerminal(session, "codex", [str(session.binary), "codex"], "managed-codex") as tui:
         tui.boot()
