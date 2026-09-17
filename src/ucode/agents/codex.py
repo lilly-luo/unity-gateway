@@ -6,13 +6,18 @@ import copy
 import hashlib
 import os
 import re
+import signal
+import socket
+import subprocess
 import tempfile
+import threading
 from collections.abc import Callable
 from pathlib import Path
 
 import tomlkit
 from tomlkit.exceptions import ParseError
 
+from ucode import gateway_proxy
 from ucode.codex_config import (
     catalog_slugs,
     codex_config_args,
@@ -32,6 +37,7 @@ from ucode.config_io import (
     write_toml_file,
 )
 from ucode.constants import (
+    LOOPBACK_HOST,
     MODEL_PROVIDER_SERVICE_HEADER,
     MODEL_SERVICE_PARENT_SCHEMA_HEADER,
     SMART_ROUTER_RECIPE_HEADER,
@@ -47,7 +53,6 @@ from ucode.databricks import (
     CodexMpsModelCatalogUnavailable,
     _fetch_codex_model_catalog,
     build_auth_token_argv,
-    build_otel_traces_endpoint,
     build_tool_base_url,
     get_databricks_token,
 )
@@ -727,23 +732,94 @@ def _reject_managed_model_catalog() -> None:
         )
 
 
-def _otel_overlay(workspace: str, token: str) -> dict:
-    """Build Codex's OTLP HTTP trace-export configuration.
+def _otel_proxy_base_url(state: dict) -> str:
+    """Loopback base URL for the codex OTLP refresh proxy, allocating a free port
+    on first call and caching it in state so successive launches reuse it."""
+    port = state.get("codex_otel_proxy_port")
+    if not isinstance(port, int):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind((LOOPBACK_HOST, 0))
+            port = sock.getsockname()[1]
+        state["codex_otel_proxy_port"] = port
+    return f"http://{LOOPBACK_HOST}:{port}"
 
-    Codex has no headers helper, so this token is visible in argv and can expire mid-session.
-    A fresh token is injected for each launch.
-    """
+
+def _otel_proxy_overlay(endpoint: str) -> dict:
+    """Codex OTLP trace exporter pointed at the loopback proxy — no auth header, since
+    the proxy injects a freshly-minted Databricks token that codex could not refresh."""
     return {
         "otel": {
             "trace_exporter": {
                 "otlp-http": {
-                    "endpoint": build_otel_traces_endpoint(workspace),
+                    "endpoint": endpoint,
                     "protocol": "binary",
-                    "headers": {"Authorization": f"Bearer {token}"},
                 }
             }
         }
     }
+
+
+def _launch_codex_with_otel_proxy(
+    state: dict,
+    base_argv: list[str],
+    tool_args: list[str],
+    workspace: str,
+    profile: str | None,
+) -> None:
+    """Run the loopback OTLP refresh proxy for the session, with Codex as a child.
+
+    The proxy must outlive the launch, so Codex runs as a child rather than
+    exec-replacing this process; mirrors Claude's relayed launch.
+    """
+    port = state.get("codex_otel_proxy_port")
+    if not isinstance(port, int):
+        _otel_proxy_base_url(state)  # allocates + caches the port in state
+        port = state["codex_otel_proxy_port"]
+    server, cache, client = gateway_proxy.start_proxy(
+        workspace,
+        profile,
+        port,
+        token_header=gateway_proxy.AUTHORIZATION_HEADER,
+        force_refresh_near_expiry=True,
+        upstream_path="ai-gateway/otel/",
+    )
+    # start_proxy may bind a different port when the cached one is busy.
+    bound_port = server.server_address[1]
+    if bound_port != port:
+        state["codex_otel_proxy_port"] = bound_port
+        save_state(state)
+    endpoint = f"http://{LOOPBACK_HOST}:{bound_port}/v1/traces"
+    otel_args = codex_config_args(_otel_proxy_overlay(endpoint))
+
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    proc = subprocess.Popen([*base_argv, *otel_args, *tool_args])
+    try:
+        returncode = proc.wait()
+    except KeyboardInterrupt:
+        proc.send_signal(signal.SIGINT)
+        returncode = proc.wait()
+    finally:
+        cache.stop()
+        server.shutdown()
+        client.close()
+    raise SystemExit(returncode)
+
+
+def _run_codex(
+    state: dict,
+    base_argv: list[str],
+    tool_args: list[str],
+    *,
+    otel_tracing: bool,
+    workspace: str | None,
+    profile: str | None,
+) -> None:
+    """Launch Codex — via the loopback proxy when OTLP tracing is on, else exec-replace."""
+    if otel_tracing and workspace:
+        _launch_codex_with_otel_proxy(state, base_argv, tool_args, workspace, profile)
+    else:
+        exec_or_spawn([*base_argv, *tool_args])
 
 
 def launch(
@@ -772,20 +848,25 @@ def launch(
     )
     if workspace and (provider or parent_schema):
         _reject_managed_model_catalog()
-    otel_args: list[str] = []
     token = None
+    otel_tracing = bool(workspace and state.get("codex_otel_tracing"))
     if workspace:
         token = _launch_token(state, workspace)
         os.environ["OAUTH_TOKEN"] = token
-        if state.get("codex_otel_tracing"):
-            otel_args = codex_config_args(_otel_overlay(workspace, token))
     if _use_legacy_layout():
         print_warning_err(
             f"Codex {agent_version(binary)} is outdated. Upgrade Codex to "
             f"{MINIMUM_CODEX_VERSION_TEXT} or newer, then run `codex --version` to verify "
             "the active installation."
         )
-        exec_or_spawn([binary, "--profile", CODEX_PROFILE_NAME, *otel_args, *tool_args])
+        _run_codex(
+            state,
+            [binary, "--profile", CODEX_PROFILE_NAME],
+            tool_args,
+            otel_tracing=otel_tracing,
+            workspace=workspace,
+            profile=state.get("profile"),
+        )
         return
     # Layer ucode's named profile as ordinary config overrides. Unlike
     # `--profile`, `--config` is accepted by runtime, utility, and server
@@ -831,7 +912,14 @@ def launch(
                 slugs = catalog_slugs(catalog)
                 if slugs:
                     profile_doc["model"] = slugs[0]
-    exec_or_spawn([binary, *codex_config_args(profile_doc), *otel_args, *tool_args])
+    _run_codex(
+        state,
+        [binary, *codex_config_args(profile_doc)],
+        tool_args,
+        otel_tracing=otel_tracing,
+        workspace=workspace,
+        profile=state.get("profile"),
+    )
 
 
 def _launch_smart_routing(state: dict, tool_args: list[str]) -> None:

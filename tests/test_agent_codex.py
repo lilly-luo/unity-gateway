@@ -1062,21 +1062,54 @@ class TestCodexLaunch:
             codex._write_model_catalog(path, {"models": [{"slug": "gpt-mps"}]})
 
     def test_injects_otel_config_when_tracing_enabled(self, tmp_path, monkeypatch):
-        launches = self._patch(tmp_path, monkeypatch)
+        # Tracing routes through the loopback refresh proxy: Codex runs as a child
+        # (Popen, not exec) pointed at the proxy, and the exporter carries no bearer
+        # (the proxy injects a fresh Databricks token per request).
+        self._patch(tmp_path, monkeypatch)
+        popen_argv: list[list[str]] = []
 
-        codex.launch(
-            {"workspace": WS, "codex_otel_tracing": True},
-            ["exec", "hi"],
-            options=LaunchOptions(),
+        class _FakeServer:
+            server_address = ("127.0.0.1", 54321)
+
+            def serve_forever(self):
+                pass
+
+            def shutdown(self):
+                pass
+
+        class _FakeProc:
+            def wait(self):
+                return 0
+
+        monkeypatch.setattr(
+            codex.gateway_proxy,
+            "start_proxy",
+            lambda *a, **k: (
+                _FakeServer(),
+                type("C", (), {"stop": lambda s: None})(),
+                type("H", (), {"close": lambda s: None})(),
+            ),
+        )
+        monkeypatch.setattr(
+            codex.subprocess, "Popen", lambda argv: popen_argv.append(argv) or _FakeProc()
         )
 
-        otel = next((arg for arg in launches[0] if arg.startswith("otel=")), None)
+        with pytest.raises(SystemExit) as exc:
+            codex.launch(
+                # Port matches the fake server so no save_state reconcile is triggered.
+                {"workspace": WS, "codex_otel_tracing": True, "codex_otel_proxy_port": 54321},
+                ["exec", "hi"],
+                options=LaunchOptions(),
+            )
+
+        assert exc.value.code == 0
+        argv = popen_argv[0]
+        otel = next((arg for arg in argv if arg.startswith("otel=")), None)
         assert otel is not None
-        assert "otlp-http" in otel
-        assert f"{WS}/ai-gateway/otel/v1/traces" in otel
+        assert "http://127.0.0.1:54321/v1/traces" in otel
         assert 'protocol = "binary"' in otel
-        assert 'Authorization = "Bearer tok"' in otel
-        assert launches[0][-2:] == ["exec", "hi"]
+        assert "Authorization" not in otel  # no credential in argv; the proxy injects it
+        assert argv[-2:] == ["exec", "hi"]
 
     def test_no_otel_config_when_tracing_disabled(self, tmp_path, monkeypatch):
         launches = self._patch(tmp_path, monkeypatch)
@@ -1383,3 +1416,24 @@ class TestWriteConfigBackup:
         assert changed is True
         assert "model" not in read_toml_safe(tmp_path / "ucode.config.toml")
         assert not (tmp_path / "backup.toml").exists()
+
+
+class TestOtelProxy:
+    """Codex OTLP tracing routes through the loopback refresh proxy (gateway_proxy),
+    so the exporter carries no bearer and the token is refreshed per request."""
+
+    def test_proxy_overlay_has_no_auth_header(self):
+        overlay = codex._otel_proxy_overlay("http://127.0.0.1:9/v1/traces")
+        exporter = overlay["otel"]["trace_exporter"]["otlp-http"]
+        assert exporter["endpoint"] == "http://127.0.0.1:9/v1/traces"
+        assert exporter["protocol"] == "binary"
+        assert "headers" not in exporter
+
+    def test_proxy_base_url_allocates_and_caches(self):
+        state: dict = {}
+        url = codex._otel_proxy_base_url(state)
+        port = state["codex_otel_proxy_port"]
+        assert isinstance(port, int)
+        assert url == f"http://127.0.0.1:{port}"
+        # Second call reuses the cached port.
+        assert codex._otel_proxy_base_url(state) == url
