@@ -270,13 +270,13 @@ cannot still be running when that gate passes. Full coverage on PRs needs no lab
 `test_ug_configure_managed.py` (marker `managed`, not `live`) runs in its own per-agent
 **Managed config** jobs against a second workspace that publishes an admin CodingAgentConfig,
 which the shared `live` workspace deliberately does not. `ug configure` applies the admin config
-with no agent selector, and each agent's generated config exposes exactly the admin's static
-`model_services` (Claude's `availableModels`/`modelPicker`, Codex's model catalog).
+with no agent selector. Claude's generated config carries the published `system.ai` parent schema
+and relies on native model discovery rather than a static picker allow-list.
 
 Treat that published CodingAgentConfig as shared CI fixture state. The managed lanes assert its
-exact model ids and its both-agent enablement, so editing the managed workspace's config (models,
-enabled agents, or defaults) breaks these lanes until the constants in `test_ug_configure_managed.py`
-are updated to match. Do not change it casually.
+model source and both-agent enablement, so editing the managed workspace's config (source, enabled
+agents, or defaults) breaks these lanes until `test_ug_configure_managed.py` is updated to match.
+Do not change it casually.
 
 The `managed_fixture` journeys use `UCODE_MANAGED_CONFIG_STUB` to short-circuit only the
 managed-config HTTP read for config shapes that workspace does not publish. In particular,

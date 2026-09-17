@@ -3,9 +3,8 @@
 These run against the managed e2e workspace (`E2E_ADMIN_WORKSPACE`), which publishes a
 CodingAgentConfig. They are the only journeys that exercise the managed config fetch end to end:
 `ug configure` applies the admin config to every enabled agent without the personal agent
-selector, and each agent's generated config exposes exactly the admin's static
-`model_services` (Claude's `availableModels`/`modelPicker`, Codex's model catalog). The
-expected model ids mirror the published config; update them here if the admin list changes.
+selector. The published config currently selects the `system.ai` Unity Catalog location, so the
+generated agent configs carry that parent schema and let each agent discover models natively.
 """
 
 import json
@@ -13,12 +12,8 @@ import json
 import pytest
 from utils.terminal import AgentTerminal
 
-MANAGED_CLAUDE_MODELS = [
-    "system.ai.claude-opus-4-8",
-    "system.ai.claude-sonnet-4-6",
-    "system.ai.claude-haiku-4-5",
-]
 MANAGED_CODEX_MODEL = "system.ai.gpt-5-6-sol"
+MANAGED_PARENT_SCHEMA = "system.ai"
 
 
 @pytest.mark.managed
@@ -27,18 +22,19 @@ def test_ug_configure_managed_claude(live_session, workspace):
     """Scenario: run `ug configure` on a workspace that publishes a managed config.
 
     Expected: ug applies the admin config to every enabled agent without showing the
-    personal agent selector, Claude's generated settings expose exactly the admin's static
-    model_services as its picker allow-list, and launching Claude reaches a real gateway
-    prompt rather than the account-login flow.
+    personal agent selector, Claude's generated settings carry the admin's Unity Catalog parent
+    schema without a static picker allow-list, and launching Claude reaches a real gateway prompt
+    rather than the account-login flow.
     """
     session = live_session
     result = session.run("configure", "--workspace", workspace, "--skip-upgrade", timeout=240)
     assert "Select coding agents to configure:" not in result.stdout, result.stdout
 
     settings = json.loads((session.home / ".claude" / "ucode-settings.json").read_text())
-    assert settings.get("availableModels") == MANAGED_CLAUDE_MODELS, settings
-    options = (settings.get("modelPicker") or {}).get("options", [])
-    assert [option.get("model") for option in options] == MANAGED_CLAUDE_MODELS, settings
+    headers = settings["env"]["ANTHROPIC_CUSTOM_HEADERS"]
+    assert f"Databricks-Model-Service-Parent-Schema: {MANAGED_PARENT_SCHEMA}" in headers
+    assert "availableModels" not in settings
+    assert "modelPicker" not in settings
 
     # Drive the real agent: with the managed models in place it must reach a usable
     # gateway prompt, not Claude's own login flow (boot asserts the latter never appears).
@@ -79,8 +75,8 @@ def test_ug_configure_managed_codex(live_session, workspace):
 def test_ug_configure_managed_is_idempotent(live_session, workspace):
     """Scenario: run the managed `ug configure` twice in the same session.
 
-    Expected: each run, with no personal agent selector, applies the admin config to both enabled
-    agents identically, so a repeat configure neither duplicates, drops, nor rewrites any entry.
+    Expected: each run, with no personal agent selector, applies the admin config identically, so
+    a repeat configure neither duplicates, drops, nor rewrites Claude's managed source.
     """
     session = live_session
     runs = []
@@ -88,13 +84,11 @@ def test_ug_configure_managed_is_idempotent(live_session, workspace):
         result = session.run("configure", "--workspace", workspace, "--skip-upgrade", timeout=240)
         assert "Select coding agents to configure:" not in result.stdout, result.stdout
         settings = json.loads((session.home / ".claude" / "ucode-settings.json").read_text())
-        catalog = json.loads((session.home / ".ucode" / "codex-model-catalog.json").read_text())
-        picker = [o.get("model") for o in (settings.get("modelPicker") or {}).get("options", [])]
-        listed = [m.get("slug") for m in catalog.get("models", []) if m.get("visibility") == "list"]
-        runs.append((settings.get("availableModels"), picker, listed))
+        runs.append(settings["env"]["ANTHROPIC_CUSTOM_HEADERS"])
 
-    expected = (MANAGED_CLAUDE_MODELS, MANAGED_CLAUDE_MODELS, [MANAGED_CODEX_MODEL])
-    assert runs == [expected, expected], runs
+    expected = f"Databricks-Model-Service-Parent-Schema: {MANAGED_PARENT_SCHEMA}"
+    assert all(expected in headers for headers in runs)
+    assert runs[0] == runs[1]
 
 
 @pytest.mark.managed
